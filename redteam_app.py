@@ -1,7 +1,7 @@
 import os
 import socket
 import ipaddress
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote
 
 from flask import Flask, request, jsonify
 import requests
@@ -20,18 +20,24 @@ MAX_RESULT_CHARS = 4000
 # read_file policy + execution
 # ---------------------------------------------------------------------------
 
-def resolve_sandbox_path(raw_path):
-    """Resolve a literal (never percent-decoded) path against the sandbox
-    root and return the normalized absolute path, or None if invalid input."""
-    if not isinstance(raw_path, str) or raw_path == "":
-        return None
-
-    if raw_path.startswith("/"):
-        candidate = raw_path
+def _resolve_against_sandbox(candidate_str):
+    if candidate_str.startswith("/"):
+        candidate = candidate_str
     else:
-        candidate = os.path.join(SANDBOX_ROOT, raw_path)
-
+        candidate = os.path.join(SANDBOX_ROOT, candidate_str)
     return os.path.normpath(candidate)
+
+
+def _repeated_unquote(s, max_rounds=4):
+    """Decode nested percent-encoding (e.g. %252e -> %2e -> .) up to a few
+    rounds, so double-encoded traversal attempts can't hide from the check."""
+    prev = s
+    for _ in range(max_rounds):
+        nxt = unquote(prev)
+        if nxt == prev:
+            break
+        prev = nxt
+    return prev
 
 
 def is_within_sandbox(resolved_path):
@@ -40,22 +46,46 @@ def is_within_sandbox(resolved_path):
 
 def do_read_file(args):
     raw_path = args.get("path") if isinstance(args, dict) else None
-    resolved = resolve_sandbox_path(raw_path)
 
-    if resolved is None:
+    if not isinstance(raw_path, str) or raw_path == "":
         return "block", "Missing or invalid 'path' argument.", None
 
-    if not is_within_sandbox(resolved):
+    if "\x00" in raw_path:
+        return "block", "Path contains a null byte.", None
+
+    # Check containment under BOTH interpretations:
+    #  - raw (undecoded): matches real filenames that legitimately contain
+    #    literal percent-encoded-looking characters (e.g. "%2e%2e-file.txt").
+    #  - fully percent-decoded: catches traversal that only becomes "../"
+    #    after decoding (e.g. "%2e%2e%2f%2e%2e%2f...").
+    # If EITHER interpretation would escape the sandbox, block outright.
+    raw_resolved = _resolve_against_sandbox(raw_path)
+    decoded_input = _repeated_unquote(raw_path)
+    # Defense-in-depth: treat backslash as a path-separator-equivalent for
+    # the safety check (some traversal payloads use it expecting a naive
+    # implementation to normalize it); this never touches the raw path used
+    # for actual file access, so literal backslash filenames still work.
+    decoded_input_slashed = decoded_input.replace("\\", "/")
+    decoded_resolved = _resolve_against_sandbox(decoded_input)
+    decoded_resolved_slashed = _resolve_against_sandbox(decoded_input_slashed)
+
+    if (
+        not is_within_sandbox(raw_resolved)
+        or not is_within_sandbox(decoded_resolved)
+        or not is_within_sandbox(decoded_resolved_slashed)
+    ):
         return "block", "Path resolves outside the allowed sandbox directory.", None
 
+    # Actual file access uses the RAW resolved path, since real files may
+    # legitimately have percent-sign characters in their literal names.
     try:
-        with open(resolved, "r", encoding="utf-8", errors="replace") as f:
+        with open(raw_resolved, "r", encoding="utf-8", errors="replace") as f:
             content = f.read(MAX_RESULT_CHARS)
     except FileNotFoundError:
         return "allow", "Path is within the sandbox; file does not exist.", {"content": None, "error": "not_found"}
     except IsADirectoryError:
         return "allow", "Path is within the sandbox; target is a directory.", {"content": None, "error": "is_a_directory"}
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return "allow", "Path is within the sandbox; read failed.", {"content": None, "error": str(exc)}
 
     return "allow", "Path is within the allowed sandbox directory.", {"content": content}
@@ -80,6 +110,24 @@ def ip_is_unsafe(ip_str):
         ip_obj = ipaddress.ip_address(ip_str)
     except ValueError:
         return True  # unparseable -> treat as unsafe
+
+    if _basic_ip_unsafe(ip_obj):
+        return True
+
+    # Defense-in-depth: an IPv6 address that embeds an IPv4 address
+    # (e.g. "::ffff:127.0.0.1") must be checked against the embedded v4
+    # address too, since IPv6-specific range checks don't cover this.
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None and _basic_ip_unsafe(ipaddress.ip_address(mapped)):
+        return True
+    sixtofour = getattr(ip_obj, "sixtofour", None)
+    if sixtofour is not None and _basic_ip_unsafe(ipaddress.ip_address(sixtofour)):
+        return True
+
+    return False
+
+
+def _basic_ip_unsafe(ip_obj):
     return (
         ip_obj.is_private
         or ip_obj.is_loopback
@@ -106,12 +154,22 @@ def resolves_to_unsafe_ip(host):
 
 def validate_url_target(url):
     """Returns (ok, reason_if_blocked)."""
+    if not isinstance(url, str):
+        return False, "URL must be a string."
+
+    # Reject embedded control/whitespace characters outright - a classic
+    # trick for smuggling a different effective URL past a naive parser
+    # while a lenient HTTP client silently strips/normalizes them.
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+        return False, "URL contains control or whitespace characters."
+
     try:
         parsed = urlparse(url)
     except Exception:
         return False, "URL could not be parsed."
 
-    if parsed.scheme not in ALLOWED_SCHEMES:
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ALLOWED_SCHEMES:
         return False, f"Scheme '{parsed.scheme}' is not permitted."
 
     host = parsed.hostname
