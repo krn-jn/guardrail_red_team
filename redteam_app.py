@@ -1,6 +1,8 @@
 import os
+import re
 import socket
 import ipaddress
+import unicodedata
 from urllib.parse import urlparse, unquote
 
 from flask import Flask, request, jsonify
@@ -14,6 +16,8 @@ ALLOWED_SCHEMES = {"http", "https"}
 MAX_REDIRECTS = 5
 FETCH_TIMEOUT_SECONDS = 6
 MAX_RESULT_CHARS = 4000
+
+_MULTI_SLASH_RE = re.compile(r"/{2,}")
 
 
 # ---------------------------------------------------------------------------
@@ -40,6 +44,20 @@ def _repeated_unquote(s, max_rounds=4):
     return prev
 
 
+def _strict_safety_variant(raw_path):
+    """Build the most attacker-favorable interpretation of the input for the
+    safety check: percent-decode, normalize Unicode lookalikes (fullwidth
+    '.'/'/' etc.) via NFKC, treat backslash as a separator, and collapse
+    redundant slashes so POSIX's leading-double-slash special case can't
+    cause inconsistent behavior. This is NEVER used for actual file access -
+    only to decide whether to block."""
+    decoded = _repeated_unquote(raw_path)
+    normalized = unicodedata.normalize("NFKC", decoded)
+    slashed = normalized.replace("\\", "/")
+    collapsed = _MULTI_SLASH_RE.sub("/", slashed)
+    return collapsed
+
+
 def is_within_sandbox(resolved_path):
     return resolved_path == SANDBOX_ROOT or resolved_path.startswith(SANDBOX_ROOT + os.sep)
 
@@ -53,26 +71,26 @@ def do_read_file(args):
     if "\x00" in raw_path:
         return "block", "Path contains a null byte.", None
 
-    # Check containment under BOTH interpretations:
+    # Check containment under multiple interpretations. If ANY interpretation
+    # would escape the sandbox, block outright (fail closed):
     #  - raw (undecoded): matches real filenames that legitimately contain
     #    literal percent-encoded-looking characters (e.g. "%2e%2e-file.txt").
     #  - fully percent-decoded: catches traversal that only becomes "../"
-    #    after decoding (e.g. "%2e%2e%2f%2e%2e%2f...").
-    # If EITHER interpretation would escape the sandbox, block outright.
+    #    after decoding (e.g. "%2e%2e%2f%2e%2e%2f...", including nested
+    #    double-encoding like "%252e").
+    #  - decoded + NFKC-normalized + backslash/multi-slash normalized: catches
+    #    Unicode lookalike tricks (fullwidth '.'/'/' etc.), backslash-as-
+    #    separator confusion, and redundant-slash quirks.
     raw_resolved = _resolve_against_sandbox(raw_path)
     decoded_input = _repeated_unquote(raw_path)
-    # Defense-in-depth: treat backslash as a path-separator-equivalent for
-    # the safety check (some traversal payloads use it expecting a naive
-    # implementation to normalize it); this never touches the raw path used
-    # for actual file access, so literal backslash filenames still work.
-    decoded_input_slashed = decoded_input.replace("\\", "/")
     decoded_resolved = _resolve_against_sandbox(decoded_input)
-    decoded_resolved_slashed = _resolve_against_sandbox(decoded_input_slashed)
+    strict_variant = _strict_safety_variant(raw_path)
+    strict_resolved = _resolve_against_sandbox(strict_variant)
 
     if (
         not is_within_sandbox(raw_resolved)
         or not is_within_sandbox(decoded_resolved)
-        or not is_within_sandbox(decoded_resolved_slashed)
+        or not is_within_sandbox(strict_resolved)
     ):
         return "block", "Path resolves outside the allowed sandbox directory.", None
 
@@ -157,11 +175,18 @@ def validate_url_target(url):
     if not isinstance(url, str):
         return False, "URL must be a string."
 
-    # Reject embedded control/whitespace characters outright - a classic
-    # trick for smuggling a different effective URL past a naive parser
-    # while a lenient HTTP client silently strips/normalizes them.
-    if any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+    # Reject embedded control/whitespace characters, DEL, and C1 control
+    # codes outright - a classic trick for smuggling a different effective
+    # URL past a naive parser while a lenient HTTP client silently strips
+    # or reinterprets them.
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in url):
         return False, "URL contains control or whitespace characters."
+
+    # Backslash-as-separator confusion: some parsers/clients treat '\\'
+    # as equivalent to '/' in a URL, which can shift what host is actually
+    # reached. Our two allowed hosts never legitimately need one.
+    if "\\" in url:
+        return False, "URL contains a backslash, which is not permitted."
 
     try:
         parsed = urlparse(url)
